@@ -39,15 +39,16 @@ class GeminiService {
         ? 'No sentences have been used yet.'
         : recentSources.map((sentence) => '- $sentence').join('\n');
     final prompt = '''
-Create exactly 5 fresh, natural, spoken-style translation flashcards.
+Create exactly 50 fresh, natural, spoken-style translation flashcards.
 Source language: ${settings.source.name} (${settings.source.code}).
 Target language: ${settings.target.name} (${settings.target.code}).
 CEFR difficulty: ${settings.level}.
 Difficulty guidance: ${_difficultyGuidance(settings.level)}
 Avoid these recently used source sentences; do not repeat or closely paraphrase them:
 $recent
-Return only JSON in this exact shape:
-{"pairs":[{"source":"...","target":"..."},{"source":"...","target":"..."},{"source":"...","target":"..."},{"source":"...","target":"..."},{"source":"...","target":"..."}]}
+Return only JSON with a top-level "pairs" array containing exactly 50 objects.
+Each object must contain a "source" string and a "target" string. Do not stop
+early, omit pairs, or add fields to the objects.
 Use translations that sound natural when spoken aloud. Do not include transliteration,
 pronunciation guides, markdown, explanations, or extra fields.
 ''';
@@ -113,8 +114,8 @@ pronunciation guides, markdown, explanations, or extra fields.
         }
         return SentencePair(source: source, target: target);
       }).toList(growable: false);
-      if (pairs.length != 5) {
-        throw const FormatException('Gemini did not return exactly 5 pairs.');
+      if (pairs.length != 50) {
+        throw const FormatException('Gemini did not return exactly 50 pairs.');
       }
       return pairs;
     } on FormatException catch (error) {
@@ -137,7 +138,10 @@ pronunciation guides, markdown, explanations, or extra fields.
         );
         final generationConfig = <String, Object>{
           'temperature': 0.9,
-          if (jsonResponse) 'responseMimeType': 'application/json',
+          if (jsonResponse) ...{
+            'responseMimeType': 'application/json',
+            'maxOutputTokens': 8192,
+          },
         };
         final response = await _client
             .post(
@@ -154,7 +158,7 @@ pronunciation guides, markdown, explanations, or extra fields.
                 'generationConfig': generationConfig,
               }),
             )
-            .timeout(const Duration(seconds: 30));
+            .timeout(Duration(seconds: jsonResponse ? 90 : 30));
         if (response.statusCode == 404 || response.statusCode == 400) {
           lastError = GeminiException(_errorMessage(response));
           continue;

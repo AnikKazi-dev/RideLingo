@@ -8,42 +8,39 @@ import 'package:audio_session/audio_session.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:just_audio/just_audio.dart';
 
-import 'gemini_service.dart';
 import 'ride_settings.dart';
 
 class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
-  RideAudioHandler({GeminiService? gemini})
-      : _gemini = gemini ?? GeminiService() {
+  RideAudioHandler() {
     _player.playbackEventStream.listen(
       (_) {},
       onError: (Object error, StackTrace stackTrace) {
         _publish('Audio playback error: $error');
       },
     );
-    mediaItem.add(const MediaItem(
-      id: 'ridelingo',
-      title: 'RideLingo',
-      artist: 'Hands-free language practice',
-    ));
+    mediaItem.add(
+      const MediaItem(
+        id: 'ridelingo',
+        title: 'RideLingo',
+        artist: 'Hands-free language practice',
+      ),
+    );
     _publish('Ready');
   }
 
   final AudioPlayer _player = AudioPlayer();
   final FlutterTts _tts = FlutterTts();
-  final GeminiService _gemini;
-  final List<SentencePair> _queue = [];
-  final List<String> _recentSources = [];
-  final Set<String> _knownSources = {};
+  final math.Random _random = math.Random();
+  final List<SentencePair> _ridePairs = [];
   RideSettings _settings = const RideSettings();
-  String _apiKey = '';
   SentencePair? _currentPair;
+  String? _lastPlayedSource;
+  int _pairIndex = 0;
   String _phase = 'Ready';
   bool _running = false;
   bool _paused = false;
-  bool _fetching = false;
   bool _skipRequested = false;
   bool _replayRequested = false;
-  bool _fatalApiError = false;
   int _sessionToken = 0;
   Completer<void> _controlSignal = Completer<void>();
 
@@ -51,52 +48,96 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<void> startRide({
     required RideSettings settings,
-    required String apiKey,
+    required List<SentencePair> sentencePairs,
   }) async {
+    if (sentencePairs.isEmpty) {
+      throw StateError(
+        'Load sentences for this selection before starting a ride.',
+      );
+    }
     await _configureSpeech();
     await _player.setAudioSource(
       AudioSource.uri(Uri.dataFromBytes(_wav(), mimeType: 'audio/wav')),
     );
     _settings = settings;
-    _apiKey = apiKey;
-    _queue.clear();
-    _recentSources.clear();
-    _knownSources.clear();
-    _fatalApiError = false;
+    _ridePairs
+      ..clear()
+      ..addAll(sentencePairs)
+      ..shuffle(_random);
+    _pairIndex = 0;
+    _lastPlayedSource = null;
     _currentPair = null;
     _skipRequested = false;
     _replayRequested = false;
     _running = true;
     _paused = false;
     final token = ++_sessionToken;
-    await (await AudioSession.instance)
-        .configure(const AudioSessionConfiguration.speech());
+    await (await AudioSession.instance).configure(
+      const AudioSessionConfiguration.speech(),
+    );
     _publish('Connecting');
-    unawaited(_fetchBatch(token));
     unawaited(_driveGuarded(token));
   }
 
   @override
-  Future<dynamic> customAction(String name, [Map<String, dynamic>? extras]) async {
+  Future<dynamic> customAction(
+    String name, [
+    Map<String, dynamic>? extras,
+  ]) async {
     switch (name) {
       case 'startRide':
         final values = extras ?? <String, dynamic>{};
         await startRide(
           settings: RideSettings.fromMap(values),
-          apiKey: values['apiKey'] as String? ?? '',
+          sentencePairs: _pairsFrom(values['pairs']),
         );
         return null;
       case 'updateSettings':
         await updateSettings(RideSettings.fromMap(extras ?? {}));
+        return null;
+      case 'updateLibrary':
+        final values = extras ?? <String, dynamic>{};
+        final rawSettings = values['settings'];
+        if (rawSettings is! Map) {
+          throw const FormatException('Ride settings were missing.');
+        }
+        await updateLibrary(
+          RideSettings.fromMap(rawSettings),
+          _pairsFrom(values['pairs']),
+        );
         return null;
       default:
         return super.customAction(name, extras);
     }
   }
 
+  List<SentencePair> _pairsFrom(Object? rawPairs) {
+    if (rawPairs is! List) {
+      throw const FormatException('Sentence bank data was missing.');
+    }
+    final pairs = rawPairs
+        .map((item) {
+          if (item is! Map ||
+              item['source'] is! String ||
+              item['target'] is! String) {
+            throw const FormatException(
+              'Sentence bank contains an invalid pair.',
+            );
+          }
+          return SentencePair(
+            source: (item['source'] as String).trim(),
+            target: (item['target'] as String).trim(),
+          );
+        })
+        .toList(growable: true);
+    if (pairs.any((pair) => pair.source.isEmpty || pair.target.isEmpty)) {
+      throw const FormatException('Sentence bank contains an empty sentence.');
+    }
+    return pairs;
+  }
+
   Future<void> updateSettings(RideSettings settings) async {
     _settings = settings;
-    _queue.clear();
     if (!_running) {
       _publish('Ready');
       return;
@@ -108,7 +149,38 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _tts.stop();
     await _player.stop();
     _publish('Updating language settings');
-    unawaited(_fetchBatch(token));
+    unawaited(_driveGuarded(token));
+  }
+
+  Future<void> updateLibrary(
+    RideSettings settings,
+    List<SentencePair> sentencePairs,
+  ) async {
+    _settings = settings;
+    _sessionToken++;
+    final token = _sessionToken;
+    _notifyControl();
+    await _tts.stop();
+    await _player.stop();
+    _ridePairs
+      ..clear()
+      ..addAll(sentencePairs)
+      ..shuffle(_random);
+    _pairIndex = 0;
+    _lastPlayedSource = null;
+    _currentPair = null;
+    _replayRequested = false;
+    _skipRequested = false;
+
+    if (sentencePairs.isEmpty) {
+      _running = false;
+      _paused = false;
+      _publish('No sentences saved for this selection');
+      return;
+    }
+    _running = true;
+    _paused = false;
+    _publish('Playing selected sentence bank');
     unawaited(_driveGuarded(token));
   }
 
@@ -159,13 +231,15 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _notifyControl();
     await _tts.stop();
     await _player.stop();
-    _queue.clear();
+    _ridePairs.clear();
     _publish('Ride stopped');
-    playbackState.add(playbackState.value.copyWith(
-      playing: false,
-      processingState: AudioProcessingState.idle,
-      controls: const [MediaControl.play],
-    ));
+    playbackState.add(
+      playbackState.value.copyWith(
+        playing: false,
+        processingState: AudioProcessingState.idle,
+        controls: const [MediaControl.play],
+      ),
+    );
     await super.stop();
   }
 
@@ -188,16 +262,31 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (_replayRequested && _currentPair != null) {
         _replayRequested = false;
       } else {
-        _currentPair = await _nextPair(token);
+        _currentPair = _nextPair();
       }
-      if (!_isCurrent(token) || _currentPair == null) return;
+      if (!_isCurrent(token)) return;
+      if (_currentPair == null) {
+        _running = false;
+        _publish('Sentence bank is empty');
+        return;
+      }
       final pair = _currentPair!;
 
-      if (!await _speak(pair.source, _settings.sourceCode, 'Source · pass 1', token)) {
+      if (!await _speak(
+        pair.source,
+        _settings.sourceCode,
+        'Source · pass 1',
+        token,
+      )) {
         return;
       }
       if (!await _wait(const Duration(milliseconds: 2500), token)) return;
-      if (!await _speak(pair.source, _settings.sourceCode, 'Source · pass 2', token)) {
+      if (!await _speak(
+        pair.source,
+        _settings.sourceCode,
+        'Source · pass 2',
+        token,
+      )) {
         return;
       }
       if (!await _chime(330, token)) return;
@@ -210,11 +299,21 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         return;
       }
       if (!await _chime(660, token)) return;
-      if (!await _speak(pair.target, _settings.targetCode, 'Answer · pass 1', token)) {
+      if (!await _speak(
+        pair.target,
+        _settings.targetCode,
+        'Answer · pass 1',
+        token,
+      )) {
         return;
       }
       if (!await _wait(const Duration(milliseconds: 2500), token)) return;
-      if (!await _speak(pair.target, _settings.targetCode, 'Answer · pass 2', token)) {
+      if (!await _speak(
+        pair.target,
+        _settings.targetCode,
+        'Answer · pass 2',
+        token,
+      )) {
         return;
       }
       if (!await _countdown(
@@ -242,72 +341,22 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
   }
 
-  Future<SentencePair?> _nextPair(int token) async {
-    while (_isCurrent(token)) {
-      if (_fatalApiError) return null;
-      if (_queue.isNotEmpty) {
-        final pair = _queue.removeAt(0);
-        _recentSources.add('[${_settings.sourceCode}] ${pair.source}');
-        if (_recentSources.length > 10) _recentSources.removeAt(0);
-        if (_queue.length < 2) unawaited(_fetchBatch(token));
-        return pair;
+  SentencePair? _nextPair() {
+    if (_ridePairs.isEmpty) return null;
+    if (_pairIndex == _ridePairs.length) {
+      _ridePairs.shuffle(_random);
+      if (_ridePairs.length > 1 &&
+          _ridePairs.first.source == _lastPlayedSource) {
+        final differentIndex = 1 + _random.nextInt(_ridePairs.length - 1);
+        final first = _ridePairs[0];
+        _ridePairs[0] = _ridePairs[differentIndex];
+        _ridePairs[differentIndex] = first;
       }
-      _publish('Waiting for sentences');
-      await _fetchBatch(token);
-      if (_queue.isEmpty && _isCurrent(token)) {
-        await _wait(const Duration(seconds: 2), token, keepSilence: false);
-      }
+      _pairIndex = 0;
     }
-    return null;
-  }
-
-  Future<void> _fetchBatch(int token) async {
-    if (_fetching || !_isCurrent(token)) return;
-    _fetching = true;
-    var delay = const Duration(seconds: 1);
-    try {
-      while (_isCurrent(token)) {
-        try {
-          final pairs = await _gemini.generateBatch(
-            key: _apiKey,
-            settings: _settings,
-            recentSources: List<String>.of(_recentSources),
-          );
-          if (!_isCurrent(token)) return;
-          final freshPairs = pairs.where((pair) {
-            return _knownSources
-                .add(_sourceKey(_settings.sourceCode, pair.source));
-          }).toList();
-          if (freshPairs.isEmpty) {
-            throw const GeminiException(
-              'Gemini repeated recent sentences. Requesting a fresh batch.',
-            );
-          }
-          _queue.addAll(freshPairs);
-          _publish(_paused ? 'Paused' : 'Ready for next sentence');
-          return;
-        } on GeminiException catch (error) {
-          if (!_isCurrent(token)) return;
-          _publish('Connection issue · retrying');
-          if (error.message.startsWith('That API key was rejected')) {
-            _fatalApiError = true;
-            _running = false;
-            _sessionToken++;
-            _notifyControl();
-            await _tts.stop();
-            await _player.stop();
-            _publish(error.message);
-            return;
-          }
-          await _wait(delay, token, keepSilence: false);
-          if (delay < const Duration(seconds: 8)) {
-            delay *= 2;
-          }
-        }
-      }
-    } finally {
-      _fetching = false;
-    }
+    final pair = _ridePairs[_pairIndex++];
+    _lastPlayedSource = pair.source;
+    return pair;
   }
 
   Future<bool> _speak(
@@ -383,9 +432,11 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final signal = _controlSignal.future;
       final elapsed = Stopwatch()..start();
       await Future.any<void>([
-        Future<void>.delayed(remaining > const Duration(seconds: 1)
-            ? const Duration(seconds: 1)
-            : remaining),
+        Future<void>.delayed(
+          remaining > const Duration(seconds: 1)
+              ? const Duration(seconds: 1)
+              : remaining,
+        ),
         signal,
       ]);
       elapsed.stop();
@@ -394,7 +445,8 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (remaining < Duration.zero) remaining = Duration.zero;
       }
       if (keepSilence &&
-          (_paused || !_isCurrent(token) ||
+          (_paused ||
+              !_isCurrent(token) ||
               (stopSilenceWhenDone && remaining == Duration.zero))) {
         await _player.stop();
       }
@@ -427,10 +479,12 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _player.stop();
     await _player.setLoopMode(LoopMode.off);
     await _player.setAudioSource(
-      AudioSource.uri(Uri.dataFromBytes(
-        _wav(frequency: frequency, durationMilliseconds: 120),
-        mimeType: 'audio/wav',
-      )),
+      AudioSource.uri(
+        Uri.dataFromBytes(
+          _wav(frequency: frequency, durationMilliseconds: 120),
+          mimeType: 'audio/wav',
+        ),
+      ),
     );
     await _player.play();
     return _isCurrent(token);
@@ -442,16 +496,15 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         AudioSource.uri(Uri.dataFromBytes(_wav(), mimeType: 'audio/wav')),
       );
       await _player.setLoopMode(LoopMode.one);
-      unawaited(_player.play().catchError((Object error) {
-        _publish('Silent audio loop error: $error');
-      }));
+      unawaited(
+        _player.play().catchError((Object error) {
+          _publish('Silent audio loop error: $error');
+        }),
+      );
     }
   }
 
   bool _isCurrent(int token) => _running && token == _sessionToken;
-
-  String _sourceKey(String languageCode, String sentence) =>
-      '$languageCode:${sentence.toLowerCase().trim().replaceAll(RegExp(r'\s+'), ' ')}';
 
   void _publish(String message) {
     customEvent.add({
@@ -462,26 +515,28 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       'phase': _phase,
     });
     final playing = _running && !_paused;
-    playbackState.add(PlaybackState(
-      controls: [
-        MediaControl.skipToPrevious,
-        playing ? MediaControl.pause : MediaControl.play,
-        MediaControl.skipToNext,
-        MediaControl.stop,
-      ],
-      systemActions: const {
-        MediaAction.play,
-        MediaAction.pause,
-        MediaAction.skipToNext,
-        MediaAction.skipToPrevious,
-        MediaAction.stop,
-      },
-      androidCompactActionIndices: const [0, 1, 2],
-      processingState: _running
-          ? AudioProcessingState.ready
-          : AudioProcessingState.idle,
-      playing: playing,
-    ));
+    playbackState.add(
+      PlaybackState(
+        controls: [
+          MediaControl.skipToPrevious,
+          playing ? MediaControl.pause : MediaControl.play,
+          MediaControl.skipToNext,
+          MediaControl.stop,
+        ],
+        systemActions: const {
+          MediaAction.play,
+          MediaAction.pause,
+          MediaAction.skipToNext,
+          MediaAction.skipToPrevious,
+          MediaAction.stop,
+        },
+        androidCompactActionIndices: const [0, 1, 2],
+        processingState: _running
+            ? AudioProcessingState.ready
+            : AudioProcessingState.idle,
+        playing: playing,
+      ),
+    );
   }
 
   Uint8List _wav({
@@ -516,9 +571,9 @@ class RideAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final sample = frequency == null
           ? 0
           : (1200 *
-                  envelope *
-                  math.sin(i * frequency * 2 * math.pi / sampleRate))
-              .round();
+                    envelope *
+                    math.sin(i * frequency * 2 * math.pi / sampleRate))
+                .round();
       bytes.setInt16(44 + i * 2, sample, Endian.little);
     }
     return bytes.buffer.asUint8List();

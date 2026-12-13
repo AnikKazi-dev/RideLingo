@@ -23,9 +23,9 @@ class _ResponseClient extends http.BaseClient {
 }
 
 void main() {
-  test('parses a structured five-pair Gemini response', () async {
+  test('parses a structured 50-pair Gemini response', () async {
     final pairs = List.generate(
-      5,
+      50,
       (index) => {'source': 'Source $index', 'target': 'Target $index'},
     );
     final client = _ResponseClient(http.Response(
@@ -50,15 +50,20 @@ void main() {
       recentSources: ['recent sentence'],
     );
 
-    expect(result, hasLength(5));
+    expect(result, hasLength(50));
     expect(result.first.source, 'Source 0');
-    expect(result.last.target, 'Target 4');
+    expect(result.last.target, 'Target 49');
     expect(client.request!.url.path, contains('gemini-3.8-flash'));
     expect(client.request!.body, contains('recent sentence'));
+    expect(client.request!.body, contains('exactly 50'));
+    final requestBody = jsonDecode(client.request!.body) as Map<String, dynamic>;
+    final generationConfig =
+        requestBody['generationConfig'] as Map<String, dynamic>;
+    expect(generationConfig['maxOutputTokens'], 8192);
     service.close();
   });
 
-  test('rejects batches that do not contain exactly five pairs', () async {
+  test('rejects batches that do not contain exactly 50 pairs', () async {
     final client = _ResponseClient(http.Response(
       jsonEncode({
         'candidates': [
